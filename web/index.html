@@ -1,0 +1,158 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Coastal Siege</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Alegreya+Sans:wght@400;500;700;800&family=Cormorant+SC:wght@600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div class="shell">
+    <div class="ambient ambient-left"></div>
+    <div class="ambient ambient-right"></div>
+
+    <header class="topbar panel">
+      <div class="brand-block">
+        <p class="eyebrow">Bio-Maritime Containment Theater</p>
+        <h1>Coastal Siege</h1>
+        <p class="subhead">An endless two-faction campaign: expand pirate control, farm gold from captured ports, and stay ahead of accelerating civilian counter-tech.</p>
+      </div>
+      <div class="headline-stats" id="headlineStats"></div>
+      <div class="controls">
+        <button id="pauseButton" class="action primary">Pause</button>
+        <button id="fullscreenButton" class="action accent">Full Screen</button>
+        <button id="resetButton" class="action">Reset</button>
+        <button id="downloadButton" class="action">Download CSV</button>
+      </div>
+    </header>
+
+    <section class="mission-strip panel">
+      <div class="mission-copy">
+        <p class="eyebrow">Command Objective</p>
+        <h2>Evolve faster than the defenders and keep the crisis alive forever.</h2>
+      </div>
+      <div id="missionMetrics" class="mission-metrics"></div>
+    </section>
+
+    <main class="layout">
+      <section class="map-stack">
+        <div class="panel map-panel">
+          <div class="panel-heading">
+            <div>
+              <p class="eyebrow">Live Theater Map</p>
+              <h2>Open-Sea Operations</h2>
+            </div>
+            <div class="sim-controls">
+              <label>
+                Step
+                <input id="stepInput" type="range" min="0.25" max="3" step="0.25" value="1">
+                <span id="stepValue">1.00h</span>
+              </label>
+              <label>
+                Speed
+                <input id="speedInput" type="range" min="0.5" max="6" step="0.5" value="2">
+                <span id="speedValue">2.0x</span>
+              </label>
+            </div>
+          </div>
+
+          <div class="map-overlays">
+            <div id="statusRibbon" class="status-ribbon"></div>
+            <div id="hotspotTray" class="hotspot-tray"></div>
+          </div>
+
+          <canvas id="battlefield" aria-label="Coastal Siege tactical map"></canvas>
+
+          <div class="map-legend">
+            <span><i class="dot stable"></i> Stable port</span>
+            <span><i class="dot strained"></i> Strained port</span>
+            <span><i class="dot blockaded"></i> Blockaded port</span>
+            <span><i class="dot pirate"></i> Pirate squadron</span>
+          </div>
+        </div>
+      </section>
+
+      <aside class="sidebar">
+        <section class="panel info-panel panel-switcher">
+          <p class="eyebrow">Command Panels</p>
+          <div id="panelTabs" class="panel-tabs">
+            <button class="panel-tab active" data-screen="overview">Overview</button>
+            <button class="panel-tab" data-screen="city">City</button>
+            <button class="panel-tab" data-screen="upgrades">Upgrades</button>
+            <button class="panel-tab" data-screen="operations">Ops</button>
+            <button class="panel-tab" data-screen="intel">Intel</button>
+            <button class="panel-tab" data-screen="howto">How To Play</button>
+          </div>
+        </section>
+
+        <section class="panel info-panel panel-screen active" data-screen="overview">
+          <p class="eyebrow">Operational Snapshot</p>
+          <div id="snapshotCards" class="snapshot-grid"></div>
+          <p class="eyebrow section-eyebrow">Global Pressure</p>
+          <div id="pressurePanel" class="pressure-panel"></div>
+        </section>
+
+        <section class="panel info-panel panel-screen" data-screen="city">
+          <p class="eyebrow">Featured Port</p>
+          <div id="featuredCity" class="featured-city"></div>
+          <p class="eyebrow section-eyebrow">Critical Ports</p>
+          <div id="cityStatus" class="city-status"></div>
+        </section>
+
+        <section class="panel info-panel panel-screen" data-screen="upgrades">
+          <p class="eyebrow">Command Upgrades</p>
+          <div id="upgradeLab" class="upgrade-lab"></div>
+        </section>
+
+        <section class="panel info-panel panel-screen" data-screen="operations">
+          <p class="eyebrow">Pirate Operations</p>
+          <div id="operationsPanel" class="operations-panel"></div>
+        </section>
+
+        <section class="panel info-panel panel-screen" data-screen="intel">
+          <p class="eyebrow">Civilian Trend</p>
+          <div class="charts-row">
+            <section>
+              <canvas id="populationChart" width="420" height="150"></canvas>
+            </section>
+            <section>
+              <p class="eyebrow section-eyebrow">Pirate Pressure</p>
+              <canvas id="threatChart" width="420" height="150"></canvas>
+            </section>
+          </div>
+          <p class="eyebrow section-eyebrow">Signal Traffic</p>
+          <div id="eventLog" class="event-log"></div>
+        </section>
+
+        <section class="panel info-panel panel-screen" data-screen="howto">
+          <p class="eyebrow">How To Play</p>
+          <div class="howto-panel">
+            <h3>Scopul tău</h3>
+            <p>Răspândește controlul piraților și ține campania în viață cât mai mult, într-un joc endless.</p>
+            <ol>
+              <li>Selectează un oraș direct din hartă sau din hotspot-uri.</li>
+              <li>Folosește Ops pentru raid, bribery și blackout ca să crești controlul local.</li>
+              <li>Investește aurul în Upgrades înainte ca Civilian Tech să te depășească.</li>
+              <li>Monitorizează City și Intel pentru orașe pe care le poți pierde.</li>
+            </ol>
+            <p class="city-meta">Shortcut-uri: Space = Pause/Resume, R = Reset.</p>
+          </div>
+        </section>
+      </aside>
+    </main>
+
+    <div class="mobile-dock panel">
+      <button id="mobilePauseButton" class="dock-action primary">Pause</button>
+      <button id="mobileFullscreenButton" class="dock-action accent">Full</button>
+      <button id="mobileResetButton" class="dock-action">Reset</button>
+      <button id="mobileExportButton" class="dock-action">CSV</button>
+    </div>
+  </div>
+
+  <script src="config.js"></script>
+  <script src="game.js"></script>
+</body>
+</html>
