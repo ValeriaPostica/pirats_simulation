@@ -8,7 +8,7 @@ from math import cos, pi, sin
 import matplotlib.pyplot as plt
 from matplotlib.patches import Circle, FancyBboxPatch
 
-from coastal_siege.entities import CityState, PirateFleet
+from coastal_siege.entities import CityState, MerchantShip, PirateFleet
 
 
 CITY_LAYOUT: dict[str, tuple[float, float]] = {
@@ -27,6 +27,13 @@ CITY_LAYOUT: dict[str, tuple[float, float]] = {
     "Dubai": (0.62, 0.58),
     "Hong Kong": (0.80, 0.62),
     "Miami": (0.20, 0.50),
+}
+
+
+RESOURCE_COLORS: dict[str, str] = {
+    "water": "#4aa3a2",
+    "food": "#8fb339",
+    "power": "#f4a259",
 }
 
 
@@ -78,6 +85,7 @@ class SimulationVisualizer:
         axis: plt.Axes,
         cities: Mapping[str, CityState],
         pirates: Sequence[PirateFleet],
+        merchant_ships: Sequence[MerchantShip],
     ) -> None:
         self._style_axis(axis, "#d7ebf0")
         axis.set_title("Tactical Sea Board", loc="left", fontsize=13, fontweight="bold")
@@ -114,13 +122,24 @@ class SimulationVisualizer:
             axis.scatter(x_pos, y_pos, s=marker_size, color=city_color, edgecolors="#12343b", linewidths=1.2, zorder=3)
             axis.text(x_pos + 0.015, y_pos + 0.015, city_name, fontsize=8, color="#12343b", weight="bold")
 
+        ships_by_id = {ship.identifier: ship for ship in merchant_ships}
         for pirate in pirates:
-            target_x, target_y = CITY_LAYOUT[pirate.target_city]
+            ship = ships_by_id.get(pirate.target_ship_id)
+            if not ship or ship.origin_city not in CITY_LAYOUT or ship.destination_city not in CITY_LAYOUT:
+                continue
+
+            origin_x, origin_y = CITY_LAYOUT[ship.origin_city]
+            dest_x, dest_y = CITY_LAYOUT[ship.destination_city]
+            ship_progress = 1.0 if ship.initial_distance <= 0.0 else 1.0 - ship.distance_remaining / ship.initial_distance
+            ship_progress = max(0.0, min(1.0, ship_progress))
+            target_x = origin_x + (dest_x - origin_x) * ship_progress
+            target_y = origin_y + (dest_y - origin_y) * ship_progress
+
             if pirate.arrived or pirate.initial_distance <= 0.0:
                 pirate_x, pirate_y = target_x + 0.02, target_y - 0.02
             else:
                 angle = (pirate.identifier * 37 % 360) * pi / 180.0
-                route_length = 0.12 + 0.18 * min(1.0, pirate.initial_distance / 24.0)
+                route_length = 0.10 + 0.16 * min(1.0, pirate.initial_distance / 24.0)
                 origin_x = min(0.96, max(0.04, target_x + cos(angle) * route_length))
                 origin_y = min(0.92, max(0.08, target_y + sin(angle) * route_length))
                 progress = 1.0 - pirate.distance_remaining / pirate.initial_distance
@@ -136,6 +155,73 @@ class SimulationVisualizer:
                 edgecolors="#f4efe1",
                 linewidths=0.7,
                 zorder=4,
+            )
+
+        for ship in merchant_ships:
+            if ship.origin_city not in CITY_LAYOUT or ship.destination_city not in CITY_LAYOUT:
+                continue
+            origin_x, origin_y = CITY_LAYOUT[ship.origin_city]
+            dest_x, dest_y = CITY_LAYOUT[ship.destination_city]
+            progress = 1.0 if ship.initial_distance <= 0.0 else 1.0 - ship.distance_remaining / ship.initial_distance
+            progress = max(0.0, min(1.0, progress))
+            ship_x = origin_x + (dest_x - origin_x) * progress
+            ship_y = origin_y + (dest_y - origin_y) * progress
+            color = RESOURCE_COLORS.get(ship.resource, "#264653")
+            axis.scatter(
+                ship_x,
+                ship_y,
+                s=42,
+                marker="o",
+                color=color,
+                edgecolors="#12343b",
+                linewidths=0.9,
+                zorder=5,
+            )
+            if ship.flag:
+                axis.text(
+                    ship_x + 0.01,
+                    ship_y - 0.012,
+                    ship.flag,
+                    fontsize=7.5,
+                    color="#12343b",
+                    weight="bold",
+                    zorder=6,
+                )
+
+        legend_x = 0.08
+        legend_y = 0.91
+        axis.text(
+            legend_x - 0.03,
+            legend_y + 0.04,
+            "Ship Cargo",
+            fontsize=8.5,
+            color="#12343b",
+            weight="bold",
+            ha="left",
+            va="center",
+            zorder=10,
+        )
+        for index, (resource, label) in enumerate((("water", "Water"), ("food", "Food"), ("power", "Power"))):
+            y_pos = legend_y - index * 0.055
+            axis.scatter(
+                legend_x,
+                y_pos,
+                s=64,
+                marker="o",
+                color=RESOURCE_COLORS.get(resource, "#264653"),
+                edgecolors="#12343b",
+                linewidths=0.8,
+                zorder=10,
+            )
+            axis.text(
+                legend_x + 0.03,
+                y_pos,
+                label,
+                fontsize=8.2,
+                color="#12343b",
+                ha="left",
+                va="center",
+                zorder=10,
             )
 
     def _draw_resource_panel(self, axis: plt.Axes, cities: Mapping[str, CityState]) -> None:
@@ -266,6 +352,7 @@ class SimulationVisualizer:
         history: dict[str, list[float]],
         cities: Mapping[str, CityState],
         pirates: Sequence[PirateFleet],
+        merchant_ships: Sequence[MerchantShip],
         recent_events: Sequence[str],
         current_hour: float,
     ) -> None:
@@ -278,7 +365,7 @@ class SimulationVisualizer:
         for axis in self.axes.flatten():
             axis.clear()
 
-        self._draw_tactical_map(ax_map, cities, pirates)
+        self._draw_tactical_map(ax_map, cities, pirates, merchant_ships)
         self._draw_resource_panel(ax_resources, cities)
         self._draw_threat_panel(ax_threat, history, cities, pirates)
         self._draw_command_panel(ax_console, cities, recent_events, current_hour)

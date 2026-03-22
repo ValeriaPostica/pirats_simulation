@@ -187,6 +187,315 @@
     Miami: ["New York", "Rio", "Los Angeles"]
   };
 
+  function buildSeaGraph(links) {
+    const graph = {};
+    for (const name of Object.keys(cityLayout)) {
+      graph[name] = [];
+    }
+
+    const addEdge = (from, to) => {
+      if (!from || !to) {
+        return;
+      }
+      if (!graph[from]) {
+        graph[from] = [];
+      }
+      if (!graph[from].includes(to)) {
+        graph[from].push(to);
+      }
+    };
+
+    for (const [from, tos] of Object.entries(links || {})) {
+      if (!Array.isArray(tos)) {
+        continue;
+      }
+      for (const to of tos) {
+        addEdge(from, to);
+        addEdge(to, from);
+      }
+    }
+    return graph;
+  }
+
+  const seaGraph = buildSeaGraph(seaLinks);
+  const seaRouteCache = new Map();
+  const seaEdgeRouteCache = new Map();
+
+  function seaNodeGeo(cityName) {
+    const city = cityLayout[cityName];
+    if (!city) {
+      return null;
+    }
+    const approach = seaApproachVectors[cityName];
+    if (!approach) {
+      return { lon: city.lon, lat: city.lat };
+    }
+    return {
+      lon: clamp(city.lon + approach.dLon, -179, 179),
+      lat: clamp(city.lat + approach.dLat, -72, 82)
+    };
+  }
+
+  function pointInPolygonLonLat(lon, lat, polygon) {
+    // Ray-casting algorithm; polygon is an array of {lon,lat}.
+    if (!Array.isArray(polygon) || polygon.length < 3) {
+      return false;
+    }
+    let inside = false;
+    for (let i = 0, j = polygon.length - 1; i < polygon.length; j = i, i += 1) {
+      const xi = polygon[i].lon;
+      const yi = polygon[i].lat;
+      const xj = polygon[j].lon;
+      const yj = polygon[j].lat;
+
+      const intersect = yi > lat !== yj > lat && lon < ((xj - xi) * (lat - yi)) / (yj - yi + 1e-12) + xi;
+      if (intersect) {
+        inside = !inside;
+      }
+    }
+    return inside;
+  }
+
+  function isPointOnLand(lon, lat) {
+    for (const polygon of landMasses) {
+      if (pointInPolygonLonLat(lon, lat, polygon)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function segmentAllWater(from, to, samples = 48) {
+    if (!from || !to) {
+      return false;
+    }
+    if (isPointOnLand(from.lon, from.lat) || isPointOnLand(to.lon, to.lat)) {
+      return false;
+    }
+    for (let i = 1; i < samples; i += 1) {
+      const t = i / samples;
+      const lon = from.lon + (to.lon - from.lon) * t;
+      const lat = from.lat + (to.lat - from.lat) * t;
+      if (isPointOnLand(lon, lat)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  function buildDetourPolyline(from, to) {
+    if (segmentAllWater(from, to)) {
+      return [from, to];
+    }
+
+    const dx = to.lon - from.lon;
+    const dy = to.lat - from.lat;
+    const length = Math.sqrt(dx * dx + dy * dy);
+    if (!length || length < 1e-6) {
+      return null;
+    }
+
+    const nx = -dy / length;
+    const ny = dx / length;
+    const baseLon = (from.lon + to.lon) * 0.5;
+    const baseLat = (from.lat + to.lat) * 0.5;
+
+    const offsets = [8, 12, 16, 22, 30, 40, 55, 70];
+    for (const offset of offsets) {
+      for (const dir of [-1, 1]) {
+        const mid = {
+          lon: clamp(baseLon + nx * offset * dir, -179, 179),
+          lat: clamp(baseLat + ny * offset * dir, -72, 82)
+        };
+        if (isPointOnLand(mid.lon, mid.lat)) {
+          continue;
+        }
+        if (segmentAllWater(from, mid, 36) && segmentAllWater(mid, to, 36)) {
+          return [from, mid, to];
+        }
+
+        // Some long links need more than one offshore bend to clear land.
+        const p1 = {
+          lon: clamp(from.lon + dx * (1 / 3) + nx * offset * dir, -179, 179),
+          lat: clamp(from.lat + dy * (1 / 3) + ny * offset * dir, -72, 82)
+        };
+        const p2 = {
+          lon: clamp(from.lon + dx * (2 / 3) + nx * offset * dir, -179, 179),
+          lat: clamp(from.lat + dy * (2 / 3) + ny * offset * dir, -72, 82)
+        };
+        if (isPointOnLand(p1.lon, p1.lat) || isPointOnLand(p2.lon, p2.lat)) {
+          continue;
+        }
+        if (segmentAllWater(from, p1, 30) && segmentAllWater(p1, p2, 30) && segmentAllWater(p2, to, 30)) {
+          return [from, p1, p2, to];
+        }
+      }
+    }
+
+    return null;
+  }
+
+  function buildSeaLegPoints(fromCity, toCity) {
+    if (!fromCity || !toCity) {
+      return null;
+    }
+    const key = fromCity < toCity ? `${fromCity}|${toCity}` : `${toCity}|${fromCity}`;
+    if (seaEdgeRouteCache.has(key)) {
+      return seaEdgeRouteCache.get(key);
+    }
+
+    const from = seaNodeGeo(fromCity);
+    const to = seaNodeGeo(toCity);
+    const polyline = from && to ? buildDetourPolyline(from, to) : null;
+    seaEdgeRouteCache.set(key, polyline);
+    return polyline;
+  }
+
+  function buildSeaRouteGeometry(routeCities) {
+    if (!Array.isArray(routeCities) || routeCities.length < 2) {
+      return null;
+    }
+
+    const points = [];
+    for (let index = 0; index < routeCities.length - 1; index += 1) {
+      const fromCity = routeCities[index];
+      const toCity = routeCities[index + 1];
+      const leg = buildSeaLegPoints(fromCity, toCity);
+      if (!leg || leg.length < 2) {
+        return null;
+      }
+
+      if (!points.length) {
+        points.push(...leg);
+      } else {
+        // Avoid duplicating the joint point.
+        points.push(...leg.slice(1));
+      }
+    }
+
+    const legLengths = [];
+    let total = 0;
+    for (let index = 0; index < points.length - 1; index += 1) {
+      const from = points[index];
+      const to = points[index + 1];
+      const length = Math.max(0.0001, geoApproxDistance(from.lon, from.lat, to.lon, to.lat));
+      legLengths.push(length);
+      total += length;
+    }
+
+    return {
+      points,
+      legLengths,
+      total: Math.max(total, 0.0001)
+    };
+  }
+
+  function findSeaRoute(startCity, endCity) {
+    if (!startCity || !endCity) {
+      return null;
+    }
+    if (startCity === endCity) {
+      return [startCity];
+    }
+
+    const cacheKey = `${startCity}→${endCity}`;
+    if (seaRouteCache.has(cacheKey)) {
+      return seaRouteCache.get(cacheKey);
+    }
+
+    if (!seaGraph[startCity] || !seaGraph[endCity]) {
+      seaRouteCache.set(cacheKey, null);
+      return null;
+    }
+
+    const queue = [startCity];
+    const visited = new Set([startCity]);
+    const previous = new Map();
+
+    while (queue.length) {
+      const current = queue.shift();
+      if (current === endCity) {
+        break;
+      }
+      for (const neighbor of seaGraph[current] || []) {
+        if (visited.has(neighbor)) {
+          continue;
+        }
+        if (!buildSeaLegPoints(current, neighbor)) {
+          continue;
+        }
+        visited.add(neighbor);
+        previous.set(neighbor, current);
+        queue.push(neighbor);
+      }
+    }
+
+    if (!visited.has(endCity)) {
+      seaRouteCache.set(cacheKey, null);
+      return null;
+    }
+
+    const route = [endCity];
+    let cursor = endCity;
+    while (cursor !== startCity) {
+      cursor = previous.get(cursor);
+      if (!cursor) {
+        seaRouteCache.set(cacheKey, null);
+        return null;
+      }
+      route.push(cursor);
+    }
+    route.reverse();
+    seaRouteCache.set(cacheKey, route);
+    return route;
+  }
+
+  function geoApproxDistance(lonA, latA, lonB, latB) {
+    const meanLat = ((latA + latB) * 0.5 * Math.PI) / 180;
+    const dx = (lonB - lonA) * Math.cos(meanLat);
+    const dy = latB - latA;
+    return Math.sqrt(dx * dx + dy * dy);
+  }
+
+  // Route lengths are derived from explicit route points now (see buildSeaRouteGeometry).
+
+  const resourceColors = {
+    water: "#4aa3a2",
+    food: "#8fb339",
+    power: "#f4a259"
+  };
+
+  const defaultCityFlags = {
+    Tokyo: "\uD83C\uDDEF\uD83C\uDDF5",
+    Shanghai: "\uD83C\uDDE8\uD83C\uDDF3",
+    Singapore: "\uD83C\uDDF8\uD83C\uDDEC",
+    Mumbai: "\uD83C\uDDEE\uD83C\uDDF3",
+    "New York": "\uD83C\uDDFA\uD83C\uDDF8",
+    "Los Angeles": "\uD83C\uDDFA\uD83C\uDDF8",
+    Rio: "\uD83C\uDDE7\uD83C\uDDF7",
+    Sydney: "\uD83C\uDDE6\uD83C\uDDFA",
+    London: "\uD83C\uDDEC\uD83C\uDDE7",
+    Hamburg: "\uD83C\uDDE9\uD83C\uDDEA",
+    "Cape Town": "\uD83C\uDDFF\uD83C\uDDE6",
+    Istanbul: "\uD83C\uDDF9\uD83C\uDDF7",
+    Dubai: "\uD83C\uDDE6\uD83C\uDDEA",
+    "Hong Kong": "\uD83C\uDDED\uD83C\uDDF0",
+    Miami: "\uD83C\uDDFA\uD83C\uDDF8"
+  };
+
+  function defaultExportsImports(cityConfig) {
+    const stocks = {
+      water: cityConfig.water,
+      food: cityConfig.food,
+      power: cityConfig.power
+    };
+    const exportResource = Object.keys(stocks).reduce((best, current) => (stocks[current] > stocks[best] ? current : best), "water");
+    return {
+      exports: [exportResource],
+      imports: ["water", "food", "power"].filter((resource) => resource !== exportResource)
+    };
+  }
+
   function mulberry32(seed) {
     let current = seed >>> 0;
     return function random() {
@@ -230,6 +539,19 @@
   function createState() {
     const random = mulberry32(config.simulation.randomSeed);
     const cities = config.cities.map((city) => ({
+      ...(() => {
+        const fallback = defaultExportsImports(city);
+        const allowedResources = new Set(["water", "food", "power"]);
+        const rawExports = Array.isArray(city.exports) ? city.exports.filter((item) => allowedResources.has(item)) : [];
+        const exportResource = rawExports.length ? rawExports[0] : fallback.exports[0];
+        const computedImports = ["water", "food", "power"].filter((resource) => resource !== exportResource);
+        const rawImports = Array.isArray(city.imports) ? city.imports.filter((item) => allowedResources.has(item) && item !== exportResource) : [];
+        return {
+          exports: [exportResource],
+          imports: rawImports.length ? rawImports : computedImports,
+          flag: city.flag || defaultCityFlags[city.name] || city.name.slice(0, 2).toUpperCase()
+        };
+      })(),
       name: city.name,
       population: city.population,
       water: city.water,
@@ -256,17 +578,25 @@
     return {
       random,
       timeStepHours: config.simulation.timeStepHours,
-      speedMultiplier: 2,
+      speedMultiplier: 1,
       currentHour: 0,
       nextSpawnHour: config.simulation.pirateSpawnIntervalHours,
+      nextTradeHour: config.simulation.tradeSpawnIntervalHours || 2,
+      nextTradeOriginIndex: 0,
       pirateCounter: 0,
       pirates: [],
+      merchantCounter: 0,
+      merchantShips: [],
+      merchantShipsSunk: 0,
+      merchantDeliveriesSinceLastExport: {},
       cities,
       history: {
         hours: [],
         totalPopulation: [],
         pirateShips: [],
-        blockadedCities: []
+        blockadedCities: [],
+        merchantShips: [],
+        merchantShipsSunk: []
       },
       hourlyExports: [],
       eventLog: ["H+000.0  Theater command online."],
@@ -304,6 +634,53 @@
 
   function cityByName(name) {
     return state.cities.find((city) => city.name === name);
+  }
+
+  function shuffleInPlace(items) {
+    for (let index = items.length - 1; index > 0; index -= 1) {
+      const pick = Math.floor(state.random() * (index + 1));
+      const swap = items[index];
+      items[index] = items[pick];
+      items[pick] = swap;
+    }
+    return items;
+  }
+
+  function getCityResource(city, resource) {
+    if (resource === "water") {
+      return city.water;
+    }
+    if (resource === "food") {
+      return city.food;
+    }
+    if (resource === "power") {
+      return city.power;
+    }
+    return 0;
+  }
+
+  function getInitialCityResource(city, resource) {
+    if (resource === "water") {
+      return city.initialWater;
+    }
+    if (resource === "food") {
+      return city.initialFood;
+    }
+    if (resource === "power") {
+      return city.initialPower;
+    }
+    return 0;
+  }
+
+  function setCityResource(city, resource, value) {
+    const safeValue = Math.max(0, value);
+    if (resource === "water") {
+      city.water = safeValue;
+    } else if (resource === "food") {
+      city.food = safeValue;
+    } else if (resource === "power") {
+      city.power = safeValue;
+    }
   }
 
   function setActiveScreen(screenKey) {
@@ -453,140 +830,379 @@
     return state.cities[0].name;
   }
 
-  function createPirateRoute(targetCity, identifier, distance) {
-    const target = cityLayout[targetCity];
-    const baseVector = seaApproachVectors[targetCity] || { dLon: 16, dLat: 0 };
-    const jitter = ((identifier * 17) % 7) - 3;
-    const scale = 0.6 + 0.55 * clamp(distance / 24, 0, 1);
+  function merchantShipGeo(ship) {
+    const origin = seaNodeGeo(ship.originCity);
+    const destination = seaNodeGeo(ship.destinationCity);
+    if (!origin || !destination) {
+      return null;
+    }
+
+    const sailingProgress = ship.initialDistance <= 0 ? 1 : 1 - ship.distanceRemaining / ship.initialDistance;
+    const progress = ship.loadingRemaining > 0 ? 0 : ship.distanceRemaining > 0 ? sailingProgress : 1;
+    const clamped = clamp(progress, 0, 1);
+
+    if (Array.isArray(ship.routePoints) && ship.routePoints.length >= 2) {
+      const points = ship.routePoints;
+      const legLengths = Array.isArray(ship.routeLegLengths) && ship.routeLegLengths.length === points.length - 1
+        ? ship.routeLegLengths
+        : null;
+      const totalLength = typeof ship.routeTotalLength === "number" ? ship.routeTotalLength : 0;
+
+      if (legLengths && totalLength > 0) {
+        const traveled = clamp(clamped, 0, 1) * totalLength;
+        let remaining = traveled;
+        let legIndex = 0;
+
+        while (legIndex < legLengths.length - 1 && remaining > legLengths[legIndex]) {
+          remaining -= legLengths[legIndex];
+          legIndex += 1;
+        }
+
+        const from = points[Math.min(legIndex, points.length - 2)];
+        const to = points[Math.min(legIndex + 1, points.length - 1)];
+        const length = Math.max(legLengths[legIndex] || 0.0001, 0.0001);
+        const t = clamp(remaining / length, 0, 1);
+
+        const result = {
+          lon: from.lon + (to.lon - from.lon) * t,
+          lat: from.lat + (to.lat - from.lat) * t,
+          headingLon: to.lon,
+          headingLat: to.lat
+        };
+
+        if (ship.loadingRemaining > 0 && points.length >= 2) {
+          result.headingLon = points[1].lon;
+          result.headingLat = points[1].lat;
+        }
+
+        return result;
+      }
+    }
+
     return {
-      originLon: clamp(target.lon + (baseVector.dLon + jitter) * scale, -179, 179),
-      originLat: clamp(target.lat + (baseVector.dLat - jitter * 0.35) * scale, -72, 82)
+      lon: origin.lon + (destination.lon - origin.lon) * clamped,
+      lat: origin.lat + (destination.lat - origin.lat) * clamped,
+      headingLon: destination.lon,
+      headingLat: destination.lat
+    };
+  }
+
+  function chooseTargetConvoy(preferredDestinationCity = "") {
+    const candidates = state.merchantShips.filter(
+      (ship) => ship.loadingRemaining <= 0 && ship.distanceRemaining > 0 && ship.cargo > 0
+    );
+    if (!candidates.length) {
+      return null;
+    }
+    const preferred = preferredDestinationCity
+      ? candidates.filter((ship) => ship.destinationCity === preferredDestinationCity)
+      : [];
+    const pool = preferred.length ? preferred : candidates;
+    return pool[Math.floor(state.random() * pool.length)];
+  }
+
+  function createPirateRouteFromShip(targetShip, identifier, distance) {
+    const shipGeo = merchantShipGeo(targetShip);
+    if (!shipGeo) {
+      return { originLon: 0, originLat: 0 };
+    }
+    const scale = 0.6 + 0.55 * clamp(distance / 24, 0, 1);
+    const jitterLon = (((identifier * 23) % 11) - 5) * 1.2;
+    const jitterLat = (((identifier * 41) % 11) - 5) * 0.8;
+    return {
+      originLon: clamp(shipGeo.lon + jitterLon * scale, -179, 179),
+      originLat: clamp(shipGeo.lat + jitterLat * scale, -72, 82)
     };
   }
 
   function updatePiratePositions(dt) {
+    const shipIds = new Set(state.merchantShips.map((ship) => ship.id));
+    const survivors = [];
     for (const pirate of state.pirates) {
+      if (pirate.ships <= 0) {
+        continue;
+      }
+
+      if (!pirate.targetShipId || !shipIds.has(pirate.targetShipId)) {
+        const newTarget = chooseTargetConvoy();
+        if (!newTarget) {
+          continue;
+        }
+        pirate.targetShipId = newTarget.id;
+        pirate.targetCity = newTarget.destinationCity;
+        pirate.distanceRemaining = Math.max(2, Math.min(pirate.distanceRemaining, randomRange(2, 10)));
+        logEvent(`Fleet ${pirate.id} retargeted to convoy ${newTarget.id} (${newTarget.originCity} → ${newTarget.destinationCity}).`);
+      }
+
       pirate.distanceRemaining = Math.max(0, pirate.distanceRemaining - pirate.speed * dt);
+      survivors.push(pirate);
+    }
+    state.pirates = survivors;
+  }
+
+  function produceResources(dt) {
+    const productionPer10k = config.simulation.productionPer10kPopPerHour ?? config.simulation.production_per_10k_pop_per_hour ?? 2.2;
+    const capMultiplier = config.simulation.productionCapMultiplier ?? config.simulation.production_cap_multiplier ?? 1.5;
+
+    for (const city of state.cities) {
+      if (!Array.isArray(city.exports) || !city.exports.length) {
+        continue;
+      }
+      const hourly = (productionPer10k * Math.max(0, city.population) / 10000) * dt;
+      const perResource = hourly / Math.max(1, city.exports.length);
+      for (const resource of city.exports) {
+        const current = getCityResource(city, resource);
+        const baseline = getInitialCityResource(city, resource);
+        const cap = Math.max(baseline, 1) * capMultiplier;
+        setCityResource(city, resource, Math.min(cap, current + perResource));
+      }
     }
   }
 
-  function updateBlockades() {
-    const arrivedByCity = new Map(state.cities.map((city) => [city.name, 0]));
+  function updateMerchantPositions(dt) {
+    const unloadHours = Math.max(0, config.simulation.tradeUnloadingHours || 1.0);
+    for (const ship of state.merchantShips) {
+      if (ship.loadingRemaining > 0) {
+        ship.loadingRemaining = Math.max(0, ship.loadingRemaining - dt);
+        continue;
+      }
+
+      if (ship.distanceRemaining > 0) {
+        ship.distanceRemaining = Math.max(0, ship.distanceRemaining - ship.speed * dt);
+        if (ship.distanceRemaining === 0 && ship.unloadingRemaining <= 0) {
+          ship.unloadingRemaining = unloadHours;
+        }
+        continue;
+      }
+
+      if (ship.unloadingRemaining > 0) {
+        ship.unloadingRemaining = Math.max(0, ship.unloadingRemaining - dt);
+      }
+    }
+  }
+
+  function chooseTradeDestination(originCity, resource) {
+    const neighborNames = seaLinks[originCity.name] || [];
+    const neighbors = neighborNames.map((name) => cityByName(name)).filter(Boolean);
+    let candidates = neighbors.filter((city) => Array.isArray(city.imports) && city.imports.includes(resource));
+    if (!candidates.length) {
+      candidates = state.cities.filter((city) => city.name !== originCity.name && Array.isArray(city.imports) && city.imports.includes(resource));
+    }
+    if (!candidates.length) {
+      candidates = state.cities.filter((city) => city.name !== originCity.name);
+    }
+
+    candidates = candidates.filter((city) => !!findSeaRoute(originCity.name, city.name));
+    if (!candidates.length) {
+      return null;
+    }
+
+    // Trade contracts: prioritize destinations with the biggest shortage of the imported resource.
+    const weights = candidates.map((city) => {
+      const current = getCityResource(city, resource);
+      const baseline = getInitialCityResource(city, resource);
+      const shortage = baseline <= 0 ? 0 : clamp((baseline - current) / baseline, 0, 1);
+      return 0.2 + 1.8 * shortage;
+    });
+    const total = weights.reduce((sum, weight) => sum + weight, 0);
+    let threshold = state.random() * total;
+    for (let index = 0; index < candidates.length; index += 1) {
+      threshold -= weights[index];
+      if (threshold <= 0) {
+        return candidates[index];
+      }
+    }
+    return candidates[candidates.length - 1];
+  }
+
+  function spawnTradeShips() {
+    const interval = config.simulation.tradeSpawnIntervalHours || 2;
+    const shipRange = config.simulation.tradeShipRange || [2, 5];
+    const cargoRange = config.simulation.tradeCargoRange || [30, 90];
+    const speedRange = config.simulation.tradeSpeedRange || [1.2, 3.2];
+    const distanceRange = config.simulation.tradeDistanceRange || [18, 64];
+    const loadingHours = Math.max(0, config.simulation.tradeLoadingHours || 1.5);
+
+    while (state.currentHour >= state.nextTradeHour) {
+      const shipsToSpawn = randomInt(shipRange[0], shipRange[1]);
+      let spawned = 0;
+
+      const cityCount = state.cities.length;
+      let attempts = 0;
+      while (spawned < shipsToSpawn && attempts < cityCount * 2) {
+        const origin = state.cities[state.nextTradeOriginIndex % cityCount];
+        state.nextTradeOriginIndex = (state.nextTradeOriginIndex + 1) % cityCount;
+        attempts += 1;
+
+        if (!Array.isArray(origin.exports) || !origin.exports.length) {
+          continue;
+        }
+
+        const resource = origin.exports[0];
+        const destination = chooseTradeDestination(origin, resource);
+        if (!destination) {
+          continue;
+        }
+        const requestedCargo = randomRange(cargoRange[0], cargoRange[1]);
+        const available = getCityResource(origin, resource);
+        const cargo = Math.min(requestedCargo, available);
+        if (cargo <= 0) {
+          continue;
+        }
+
+        const routeCities = findSeaRoute(origin.name, destination.name);
+        const routeGeometry = routeCities ? buildSeaRouteGeometry(routeCities) : null;
+        if (!routeCities || !routeGeometry) {
+          continue;
+        }
+
+        setCityResource(origin, resource, available - cargo);
+        state.merchantCounter += 1;
+        const distance = randomRange(distanceRange[0], distanceRange[1]);
+        const speed = randomRange(speedRange[0], speedRange[1]);
+        const destinationDefense = destination.defense || 0;
+        const escortBase = config.simulation.convoyEscortBase ?? config.simulation.convoy_escort_base ?? 0.12;
+        const escortPerDefense = config.simulation.convoyEscortPerDefense ?? config.simulation.convoy_escort_per_defense ?? 0.0018;
+        const escortStrength = clamp(
+          escortBase + escortPerDefense * destinationDefense + 0.02 * (state.civilianTech / 12) - 0.035 * upgradeLevel("saboteurs"),
+          0,
+          0.75
+        );
+
+        state.merchantShips.push({
+          id: state.merchantCounter,
+          originCity: origin.name,
+          destinationCity: destination.name,
+          resource,
+          cargo,
+          distanceRemaining: distance,
+          initialDistance: distance,
+          speed,
+          flag: origin.flag || "",
+          loadingRemaining: loadingHours,
+          unloadingRemaining: 0,
+          escortStrength,
+          routeCities,
+          routePoints: routeGeometry.points,
+          routeLegLengths: routeGeometry.legLengths,
+          routeTotalLength: routeGeometry.total
+        });
+        spawned += 1;
+        logEvent(`Convoy ${state.merchantCounter} departed ${origin.name} → ${destination.name} carrying ${resource}.`);
+      }
+
+      state.nextTradeHour += interval;
+    }
+  }
+
+  function deliverTradeShips() {
+    const remaining = [];
+    for (const ship of state.merchantShips) {
+      if (ship.loadingRemaining > 0) {
+        remaining.push(ship);
+        continue;
+      }
+
+      if (ship.distanceRemaining > 0 || ship.unloadingRemaining > 0) {
+        remaining.push(ship);
+        continue;
+      }
+
+      if (ship.cargo <= 0) {
+        continue;
+      }
+      const destination = cityByName(ship.destinationCity);
+      if (destination) {
+        const current = getCityResource(destination, ship.resource);
+        setCityResource(destination, ship.resource, current + ship.cargo);
+        state.merchantDeliveriesSinceLastExport[ship.destinationCity] =
+          (state.merchantDeliveriesSinceLastExport[ship.destinationCity] || 0) + 1;
+        logEvent(`Convoy ${ship.id} delivered ${ship.resource} to ${ship.destinationCity}.`);
+      }
+    }
+    state.merchantShips = remaining;
+  }
+
+  function resolvePirateRaidsOnShipping(dt) {
+    if (!state.merchantShips.length) {
+      return;
+    }
+
+    void dt;
+    const shipsById = new Map(state.merchantShips.map((ship) => [ship.id, ship]));
+    const pirateSurvivors = [];
+    const sunkShipIds = new Set();
+
     for (const pirate of state.pirates) {
-      if (pirate.distanceRemaining <= 0 && pirate.ships > 0) {
-        arrivedByCity.set(pirate.targetCity, arrivedByCity.get(pirate.targetCity) + pirate.ships);
+      if (pirate.distanceRemaining > 0 || pirate.ships <= 0) {
+        pirateSurvivors.push(pirate);
+        continue;
+      }
+
+      const ship = shipsById.get(pirate.targetShipId);
+      if (!ship || ship.loadingRemaining > 0 || ship.distanceRemaining <= 0 || ship.cargo <= 0) {
+        continue;
+      }
+
+      const escort = ship.escortStrength || 0;
+      const pirateBoost = 0.12 * upgradeLevel("heavyCannons");
+      const baseSuccess = clamp(0.55 + 0.01 * pirate.ships + pirateBoost - 0.9 * escort, 0.08, 0.97);
+      if (state.random() < baseSuccess) {
+        sunkShipIds.add(ship.id);
+        state.merchantShipsSunk += 1;
+        logEvent(`Pirates intercepted convoy ${ship.id} at sea (lost ${ship.resource}).`);
+      } else {
+        pirate.ships = Math.max(0, pirate.ships - (2 + 3 * escort));
+        logEvent(`Convoy ${ship.id} fought off a pirate raid (escorts held).`);
       }
     }
 
+    if (sunkShipIds.size) {
+      state.merchantShips = state.merchantShips.filter((ship) => !sunkShipIds.has(ship.id));
+    }
+
+    state.pirates = pirateSurvivors;
+    state.merchantShips = state.merchantShips.filter((ship) => !(ship.cargo <= 0 && ship.distanceRemaining <= 0));
+  }
+
+  function updateBlockades() {
     for (const city of state.cities) {
-      const wasBlockaded = city.blockaded;
-      const arrivedShips = arrivedByCity.get(city.name);
-      city.blockaded = arrivedShips > 0;
-      city.blockadeEffectiveness = blockadeEffectiveness(arrivedShips, city.defense);
-      if (city.blockaded && !wasBlockaded) {
-        logEvent(`${city.name} entered blockade at ${Math.round(city.blockadeEffectiveness * 100)}% severity.`);
-      }
-      if (!city.blockaded && wasBlockaded) {
-        logEvent(`${city.name} reopened its sea lane.`);
-      }
+      city.blockaded = false;
+      city.blockadeEffectiveness = 0;
     }
   }
 
   function depleteResources(dt) {
     for (const city of state.cities) {
-      const sabotageBoost = 1 + 0.05 * upgradeLevel("saboteurs");
       const infiltrationPenalty = 1 + city.infiltration / 220;
-      city.water = resourceDepletion(city.water, dt, city.blockaded);
+      city.water = resourceDepletion(city.water, dt, false);
       city.food = Math.max(
         0,
         city.food
           - config.simulation.foodDepletionPerHour * dt * infiltrationPenalty
-          - config.simulation.foodBlockadePenalty * city.blockadeEffectiveness * sabotageBoost
       );
       city.power = Math.max(
         0,
         city.power
           - config.simulation.powerDepletionPerHour * dt * infiltrationPenalty
-          - config.simulation.powerBlockadePenalty * city.blockadeEffectiveness * sabotageBoost
       );
     }
   }
 
   function resolveNavalCombat(dt) {
-    let destroyedFleets = 0;
-    const survivors = [];
-    for (const pirate of state.pirates) {
-      if (pirate.distanceRemaining > 0 || pirate.ships <= 0) {
-        survivors.push(pirate);
-        continue;
-      }
-      const city = cityByName(pirate.targetCity);
-      const pirateWeapons = 1 + 0.16 * upgradeLevel("heavyCannons");
-      const civilianWeapons = 1 + 0.12 * state.civilianTech;
-      const { militaryLoss, pirateLoss } = lanchesterLosses(city.militaryStrength * pirateWeapons, pirate.ships * civilianWeapons, dt);
-      const militaryBefore = city.militaryStrength;
-      city.militaryStrength = Math.max(0, city.militaryStrength + militaryLoss);
-      pirate.ships = Math.max(0, pirate.ships + pirateLoss);
-      if (militaryBefore > 0 && city.militaryStrength === 0) {
-        logEvent(`${city.name} harbor guns have fallen silent.`);
-      }
-      if (pirate.ships > 0) {
-        survivors.push(pirate);
-      } else {
-        destroyedFleets += 1;
-        logEvent(`Fleet ${pirate.id} was sunk off ${city.name}.`);
-      }
-    }
-    state.pirates = survivors;
-    return destroyedFleets;
+    void dt;
+    // Pirates do not fight cities; they only raid convoys.
+    return 0;
   }
 
   function spreadPirateNetwork(dt) {
-    const nextValues = new Map();
-    for (const city of state.cities) {
-      const directPressure = city.blockadeEffectiveness * 2.4 + (city.blockaded ? 1.8 : 0.5);
-      const incomingPressure = state.pirates
-        .filter((pirate) => pirate.targetCity === city.name)
-        .reduce((sum, pirate) => sum + pirate.ships, 0) / 80;
-      const neighbors = seaLinks[city.name] || [];
-      const spread = neighbors.reduce((sum, neighborName) => {
-        const neighbor = cityByName(neighborName);
-        return sum + (neighbor ? neighbor.infiltration : 0);
-      }, 0) / Math.max(1, neighbors.length);
-      const surveillanceMitigation = 0.1 * state.civilianTech;
-      const drift = 0.12 + directPressure + incomingPressure + spread / 30 - surveillanceMitigation;
-      const cooling = city.blockaded ? 0 : 0.04 * state.civilianTech;
-      nextValues.set(city.name, clamp(city.infiltration + (drift - cooling) * dt, 0, 100));
-    }
-
-    for (const city of state.cities) {
-      city.infiltration = nextValues.get(city.name);
-    }
+    void dt;
+    // With pirates restricted to open-sea convoy raiding, this system is disabled.
   }
 
   function updateCityControlFront(dt) {
-    for (const city of state.cities) {
-      const incomingShips = state.pirates
-        .filter((pirate) => pirate.targetCity === city.name)
-        .reduce((sum, pirate) => sum + pirate.ships, 0);
-      const piratePressure =
-        city.blockadeEffectiveness * 26
-        + incomingShips / 6
-        + city.infiltration * 0.28
-        + 2.2 * upgradeLevel("heavyCannons")
-        + 1.4 * upgradeLevel("fleetSize");
-      const civilianStrength =
-        (city.militaryStrength / Math.max(1, city.defense)) * 14
-        + state.civilianTech * 2.8;
-      const delta = (piratePressure - civilianStrength) * 0.05 * dt;
-      city.control = clamp(city.control + delta, 0, 100);
-
-      if (city.control >= 65) {
-        setCityOwner(city, "pirates");
-      } else if (city.control <= 35) {
-        setCityOwner(city, "civilians");
-      }
-    }
+    void dt;
+    // Pirates do not take cities in this model; they only attack shipping.
   }
 
   function updateCivilianTech(dt) {
@@ -636,8 +1252,6 @@
 
   function spawnPirates() {
     while (state.currentHour >= state.nextSpawnHour) {
-      state.pirateCounter += 1;
-      const targetCity = chooseTargetCity();
       const waveMultiplier = 1 + state.waveLevel * 0.16 + averageInfiltration() / 200;
       const doctrineBoost = 1 + 0.16 * upgradeLevel("fleetSize");
       const ships = Math.round(
@@ -645,10 +1259,21 @@
       );
       const distance = randomRange(config.simulation.pirateDistanceRange[0], config.simulation.pirateDistanceRange[1]);
       const speed = randomRange(config.simulation.pirateSpeedRange[0], config.simulation.pirateSpeedRange[1]) * (1 + 0.12 * upgradeLevel("fastEngines"));
-      const route = createPirateRoute(targetCity, state.pirateCounter, distance);
+      const enginePressure = 0.22 * upgradeLevel("fastEngines");
+      const adaptiveInterval = Math.max(1.2, config.simulation.pirateSpawnIntervalHours - state.waveLevel * 0.28 - enginePressure);
+
+      const targetShip = chooseTargetConvoy();
+      if (!targetShip) {
+        state.nextSpawnHour += adaptiveInterval;
+        continue;
+      }
+
+      state.pirateCounter += 1;
+      const route = createPirateRouteFromShip(targetShip, state.pirateCounter, distance);
       state.pirates.push({
         id: state.pirateCounter,
-        targetCity,
+        targetCity: targetShip.destinationCity,
+        targetShipId: targetShip.id,
         ships,
         distanceRemaining: distance,
         initialDistance: distance,
@@ -656,9 +1281,7 @@
         originLon: route.originLon,
         originLat: route.originLat
       });
-      logEvent(`Fleet ${state.pirateCounter} sighted on approach to ${targetCity} with ${ships} ships.`);
-      const enginePressure = 0.22 * upgradeLevel("fastEngines");
-      const adaptiveInterval = Math.max(1.2, config.simulation.pirateSpawnIntervalHours - state.waveLevel * 0.28 - enginePressure);
+      logEvent(`Fleet ${state.pirateCounter} hunting convoy ${targetShip.id} (${targetShip.originCity} → ${targetShip.destinationCity}).`);
       state.nextSpawnHour += adaptiveInterval;
     }
   }
@@ -668,6 +1291,8 @@
     state.history.totalPopulation.push(state.cities.reduce((sum, city) => sum + city.population, 0));
     state.history.pirateShips.push(state.pirates.reduce((sum, pirate) => sum + pirate.ships, 0));
     state.history.blockadedCities.push(state.cities.filter((city) => city.blockaded).length);
+    state.history.merchantShips.push(state.merchantShips.length);
+    state.history.merchantShipsSunk.push(state.merchantShipsSunk);
 
     const snapshot = state.cities.map((city) => {
       const arrived = state.pirates
@@ -676,6 +1301,11 @@
       const enRoute = state.pirates
         .filter((pirate) => pirate.targetCity === city.name && pirate.distanceRemaining > 0)
         .reduce((sum, pirate) => sum + pirate.ships, 0);
+
+      const merchantArrived = state.merchantDeliveriesSinceLastExport[city.name] || 0;
+      const merchantEnRoute = state.merchantShips
+        .filter((ship) => ship.destinationCity === city.name && ship.distanceRemaining > 0 && ship.cargo > 0)
+        .length;
 
       return {
         simulation_hour: state.currentHour.toFixed(2),
@@ -689,19 +1319,27 @@
         blockaded: city.blockaded,
         blockade_effectiveness: city.blockadeEffectiveness.toFixed(4),
         pirate_ships_arrived: arrived.toFixed(2),
-        pirate_ships_en_route: enRoute.toFixed(2)
+        pirate_ships_en_route: enRoute.toFixed(2),
+        merchant_ships_arrived: merchantArrived,
+        merchant_ships_en_route: merchantEnRoute,
+        merchant_ships_sunk_total: state.merchantShipsSunk
       };
     });
 
     state.hourlyExports.push(...snapshot);
     localStorage.setItem("coastal-siege-export", JSON.stringify(state.hourlyExports));
+    state.merchantDeliveriesSinceLastExport = {};
   }
 
   function simulationStep() {
     const dt = state.timeStepHours;
     updatePiratePositions(dt);
+    updateMerchantPositions(dt);
     updateBlockades();
+    resolvePirateRaidsOnShipping(dt);
+    deliverTradeShips();
     spreadPirateNetwork(dt);
+    produceResources(dt);
     depleteResources(dt);
     const destroyedFleets = resolveNavalCombat(dt);
     updateCityControlFront(dt);
@@ -710,6 +1348,7 @@
     generateGold(dt, destroyedFleets);
     state.currentHour += dt;
     state.waveLevel = 1 + Math.floor(state.currentHour / 30);
+    spawnTradeShips();
     spawnPirates();
     recordHistory();
     state.longestSurvival = Math.max(state.longestSurvival, state.currentHour);
@@ -910,10 +1549,63 @@
     battlefieldContext.restore();
   }
 
+  function drawMerchantShips(width, height) {
+    for (const ship of state.merchantShips) {
+      const geo = merchantShipGeo(ship);
+      if (!geo) {
+        continue;
+      }
+      const projected = projectGeoPoint(geo.lon, geo.lat, width, height);
+      const x = projected.x;
+      const y = projected.y;
+
+      let angle = 0;
+      if (typeof geo.headingLon === "number" && typeof geo.headingLat === "number") {
+        const headingProjected = projectGeoPoint(geo.headingLon, geo.headingLat, width, height);
+        const dx = headingProjected.x - x;
+        const dy = headingProjected.y - y;
+        if (Math.abs(dx) + Math.abs(dy) > 0.0001) {
+          angle = Math.atan2(dy, dx);
+        }
+      } else {
+        const origin = cityLayout[ship.originCity];
+        const destination = cityLayout[ship.destinationCity];
+        if (origin && destination) {
+          const originProjected = projectGeoPoint(origin.lon, origin.lat, width, height);
+          const destProjected = projectGeoPoint(destination.lon, destination.lat, width, height);
+          angle = Math.atan2(destProjected.y - originProjected.y, destProjected.x - originProjected.x);
+        }
+      }
+
+      if (ship.distanceRemaining <= 0 && Array.isArray(ship.routePoints) && ship.routePoints.length >= 2) {
+        const prevPoint = ship.routePoints[ship.routePoints.length - 2];
+        const lastPoint = ship.routePoints[ship.routePoints.length - 1];
+        if (prevPoint && lastPoint) {
+          const prevProjected = projectGeoPoint(prevPoint.lon, prevPoint.lat, width, height);
+          const lastProjected = projectGeoPoint(lastPoint.lon, lastPoint.lat, width, height);
+          angle = Math.atan2(lastProjected.y - prevProjected.y, lastProjected.x - prevProjected.x);
+        }
+      }
+
+      const color = resourceColors[ship.resource] || "#7ae0b9";
+      drawShip(x, y, angle, 0.7, color);
+
+      if (ship.flag) {
+        battlefieldContext.fillStyle = "rgba(247, 243, 232, 0.92)";
+        battlefieldContext.font = '700 12px "Rajdhani", sans-serif';
+        battlefieldContext.fillText(ship.flag, x + 14, y - 6);
+      }
+    }
+  }
+
   function drawPirates(width, height) {
     for (const pirate of state.pirates) {
-      const target = cityLayout[pirate.targetCity];
-      const targetProjected = projectGeoPoint(target.lon, target.lat, width, height);
+      const ship = state.merchantShips.find((candidate) => candidate.id === pirate.targetShipId);
+      const shipGeo = ship ? merchantShipGeo(ship) : null;
+      if (!shipGeo) {
+        continue;
+      }
+      const targetProjected = projectGeoPoint(shipGeo.lon, shipGeo.lat, width, height);
       const targetX = targetProjected.x;
       const targetY = targetProjected.y;
       const progress = pirate.initialDistance <= 0 ? 1 : 1 - pirate.distanceRemaining / pirate.initialDistance;
@@ -953,13 +1645,14 @@
 
     drawBackground(cssWidth, cssHeight);
     drawLand(cssWidth, cssHeight);
+    drawMerchantShips(cssWidth, cssHeight);
     drawPirates(cssWidth, cssHeight);
     state.cities.forEach((city) => drawCity(city, cssWidth, cssHeight));
 
     battlefieldContext.fillStyle = "rgba(4, 14, 19, 0.65)";
-    battlefieldContext.fillRect(18, 18, 240, 90);
+    battlefieldContext.fillRect(18, 18, 240, 132);
     battlefieldContext.strokeStyle = "rgba(255,255,255,0.16)";
-    battlefieldContext.strokeRect(18, 18, 240, 90);
+    battlefieldContext.strokeRect(18, 18, 240, 132);
     battlefieldContext.fillStyle = "#dca15d";
     battlefieldContext.font = '700 15px "Cinzel", serif';
     battlefieldContext.fillText("Naval Theater Board", 34, 46);
@@ -967,6 +1660,28 @@
     battlefieldContext.font = '600 14px "Rajdhani", sans-serif';
     battlefieldContext.fillText(`Sim Hour: ${state.currentHour.toFixed(1)}`, 34, 70);
     battlefieldContext.fillText(`Pirate Fleets: ${state.pirates.length}`, 34, 92);
+
+    battlefieldContext.fillStyle = "rgba(219, 233, 234, 0.85)";
+    battlefieldContext.font = '700 12px "Rajdhani", sans-serif';
+    battlefieldContext.fillText("Legend", 34, 114);
+    const legendItems = [
+      { label: "Water", color: resourceColors.water },
+      { label: "Food", color: resourceColors.food },
+      { label: "Power", color: resourceColors.power }
+    ];
+    battlefieldContext.font = '600 12px "Rajdhani", sans-serif';
+    legendItems.forEach((item, index) => {
+      const y = 132 + index * 14;
+      battlefieldContext.beginPath();
+      battlefieldContext.arc(38, y - 4, 5, 0, Math.PI * 2);
+      battlefieldContext.fillStyle = item.color;
+      battlefieldContext.fill();
+      battlefieldContext.strokeStyle = "rgba(255,255,255,0.35)";
+      battlefieldContext.lineWidth = 1;
+      battlefieldContext.stroke();
+      battlefieldContext.fillStyle = "rgba(219, 233, 234, 0.92)";
+      battlefieldContext.fillText(item.label, 50, y);
+    });
 
     const score = Math.round(readinessScore() * 1000 + state.currentHour * 8);
     battlefieldContext.fillStyle = "rgba(4, 14, 19, 0.72)";
@@ -1089,10 +1804,17 @@
       const ships = Math.round(14 + state.waveLevel * 2 + upgradeLevel("fleetSize") * 3);
       const distance = randomRange(4, 10);
       const speed = randomRange(2.2, 4.8) * (1 + 0.1 * upgradeLevel("fastEngines"));
-      const route = createPirateRoute(city.name, state.pirateCounter, distance);
+      const targetShip = chooseTargetConvoy(city.name) || chooseTargetConvoy();
+      if (!targetShip) {
+        logEvent(`No convoys available to raid near ${city.name}.`);
+        render();
+        return;
+      }
+      const route = createPirateRouteFromShip(targetShip, state.pirateCounter, distance);
       state.pirates.push({
         id: state.pirateCounter,
-        targetCity: city.name,
+        targetCity: targetShip.destinationCity,
+        targetShipId: targetShip.id,
         ships,
         distanceRemaining: distance,
         initialDistance: distance,
@@ -1100,18 +1822,13 @@
         originLon: route.originLon,
         originLat: route.originLat
       });
-      city.infiltration = clamp(city.infiltration + 6, 0, 100);
-      logEvent(`Raid lansat asupra ${city.name} (${ships} corăbii).`);
+      logEvent(`Raid launched: hunting convoy ${targetShip.id} (${targetShip.originCity} → ${targetShip.destinationCity}).`);
     } else if (operationKey === "bribe") {
       city.infiltration = clamp(city.infiltration + 14 + 2 * upgradeLevel("blackMarket"), 0, 100);
-      city.militaryStrength = Math.max(0, city.militaryStrength - 8 - 4 * upgradeLevel("saboteurs"));
       city.control = clamp(city.control + 7, 0, 100);
       logEvent(`Insiderii din ${city.name} au fost cumpărați.`);
     } else if (operationKey === "blackout") {
-      city.power = Math.max(0, city.power - 90 - 22 * upgradeLevel("saboteurs"));
-      city.water = Math.max(0, city.water - 26);
       city.control = clamp(city.control + 11, 0, 100);
-      city.blockaded = true;
       logEvent(`Blackout executat în ${city.name}.`);
     }
 

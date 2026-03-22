@@ -18,6 +18,9 @@ class CityState:
     military_strength: float = field(init=False)
     blockaded: bool = False
     blockade_effectiveness: float = 0.0
+    exports: tuple[str, ...] = ()
+    imports: tuple[str, ...] = ()
+    flag: str = ""
 
     initial_population: float = field(init=False)
     initial_water: float = field(init=False)
@@ -45,10 +48,14 @@ class CityState:
 
 @dataclass(slots=True)
 class PirateFleet:
-    """A pirate flotilla sailing toward a target city."""
+    """A pirate flotilla hunting a target merchant convoy.
+
+    Pirates never sail to or attack cities directly in this model.
+    """
 
     identifier: int
     target_city: str
+    target_ship_id: int
     ships: float
     distance_remaining: float
     initial_distance: float
@@ -57,4 +64,26 @@ class PirateFleet:
     @property
     def arrived(self) -> bool:
         """Return whether the pirate fleet has reached its target blockade zone."""
+        return self.distance_remaining <= 0.0
+
+
+@dataclass(slots=True)
+class MerchantShip:
+    """A merchant ship carrying a resource between two cities."""
+
+    identifier: int
+    origin_city: str
+    destination_city: str
+    resource: str
+    cargo: float
+    distance_remaining: float
+    initial_distance: float
+    speed: float
+    flag: str = ""
+    escort_strength: float = 0.0
+    loading_hours_remaining: float = 0.0
+    unloading_hours_remaining: float = 0.0
+
+    @property
+    def arrived(self) -> bool:
         return self.distance_remaining <= 0.0
